@@ -2,26 +2,90 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [master]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  # Cheap gate: decides whether the expensive test steps need to run.
+  # Draft PRs skip everything; ready_for_review triggers a fresh run.
+  changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[].filename')
+          # Docs-only = docs/** or *.md, except README.md (read by setup.py).
+          code=$(printf '%s\n' "$files" | grep -vE '^docs/|\.md$|^$' | head -n1 || true)
+          if [ -z "$files" ] || [ -n "$code" ] || printf '%s\n' "$files" | grep -qxF 'README.md'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docs-only change; test steps will be skipped."
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: changes
+    # `!cancelled()` keeps the matrix running when the `changes` gate fails
+    # (API outage, rate limit, permissions) instead of being skipped, since a
+    # skipped job reports Success and would satisfy required checks without
+    # testing. Draft PRs are still skipped intentionally.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+    # Every matrix cell always reports so the `test (X.Y)` check names stay
+    # stable. Steps only run on master pushes (full matrix) or, for PRs,
+    # on the single 3.12 cell when non-docs files changed. If the gate did
+    # not succeed, fail closed: treat the change as code and run the tests.
+    env:
+      RUN_TESTS: ${{ (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && (github.event_name != 'pull_request' || matrix.python-version == '3.12') }}
     steps:
-      - uses: actions/checkout@v4
+      - if: env.RUN_TESTS == 'true'
+        uses: actions/checkout@v4
       - name: Set up Python ${{ matrix.python-version }}
+        if: env.RUN_TESTS == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            setup.py
       - name: Install package and test deps
+        if: env.RUN_TESTS == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -e .
           pip install pytest
       - name: Run tests
+        if: env.RUN_TESTS == 'true'
         run: pytest tests/ -q --tb=short
+      - name: Skipped
+        if: env.RUN_TESTS != 'true'
+        run: echo "Tests skipped for this cell (docs-only change or non-primary PR cell)."
