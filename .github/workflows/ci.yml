@@ -48,6 +48,11 @@ jobs:
 
   test:
     needs: changes
+    # `!cancelled()` keeps the matrix running when the `changes` gate fails
+    # (API outage, rate limit, permissions) instead of being skipped, since a
+    # skipped job reports Success and would satisfy required checks without
+    # testing. Draft PRs are still skipped intentionally.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -56,9 +61,10 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     # Every matrix cell always reports so the `test (X.Y)` check names stay
     # stable. Steps only run on master pushes (full matrix) or, for PRs,
-    # on the single 3.12 cell when non-docs files changed.
+    # on the single 3.12 cell when non-docs files changed. If the gate did
+    # not succeed, fail closed: treat the change as code and run the tests.
     env:
-      RUN_TESTS: ${{ needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || matrix.python-version == '3.12') }}
+      RUN_TESTS: ${{ (needs.changes.result != 'success' || needs.changes.outputs.code == 'true') && (github.event_name != 'pull_request' || matrix.python-version == '3.12') }}
     steps:
       - if: env.RUN_TESTS == 'true'
         uses: actions/checkout@v4
